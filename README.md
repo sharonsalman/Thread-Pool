@@ -2,7 +2,7 @@
 
 ## Overview
 This project implements a **Thread Pool** with a **Thread‑Safe Priority Queue** (`WaitableQueue`) and a `FutureTask<T>` mechanism for returning values from tasks.  
-It provides efficient synchronization, dynamic scalability, and explicit control over task scheduling and lifecycle.
+It provides efficient synchronization, **priority‑based scheduling**, dynamic scalability, and explicit control over the worker lifecycle.
 
 All components live in the `ilrd` namespace and are intended for modular use in multi‑threaded frameworks (e.g., reactors, schedulers, async task systems).
 
@@ -13,11 +13,14 @@ All components live in the `ilrd` namespace and are intended for modular use in 
 ### 1) ThreadPool
 A robust pool of worker threads that execute tasks concurrently with **priority‑based scheduling**.
 
+**Default thread count**
+- By default, the pool launches **`std::thread::hardware_concurrency()`** workers (you can pass a specific number to the constructor).
+
 **Key Features**
 - **ITPTask interface** — abstract base for all executable tasks.  
 - **FunctionTask** — wraps any `std::function<void()>`.  
-- **FutureTask<T>** — runs a callable that returns `T`, with a *blocking* `GetResult()` guarded by a semaphore (details below).  
-- **Priority scheduling** — tasks are stored in a **thread‑safe priority queue**  
+- **FutureTask<T>** — runs a callable that returns `T`; `GetResult()` is **semaphore‑guarded** (blocks until the result is ready).  
+- **Priority scheduling** — tasks live in a **thread‑safe priority queue**  
   (`WaitableQueue<PrioritizedTask, PriorityQueue<PrioritizedTask>>`), ensuring higher‑priority tasks run first.  
 - **Dynamic scaling** — add/remove threads at runtime via `SetNumberOfThreads()`.  
 - **Pause/Resume** — suspend and resume workers safely.  
@@ -38,27 +41,33 @@ enum Priority_t { PRIVATE = 0, HIGH = 1, MEDIUM = 2, LOW = 3 };
 // Lower enum value => higher priority (PRIVATE is the highest).
 ```
 
-**Worker Loop (high level)**
-1) Pop highest‑priority task from the queue.  
-2) Execute `Run()`.  
-3) Repeat until stop signal.
+**How priority is enforced**
+- Internally, `PrioritizedTask` defines `operator<` such that tasks with **smaller enum values are considered “greater priority”**.  
+- The pool stores tasks in a `WaitableQueue` that wraps a `PriorityQueue` (adapter over `std::priority_queue`), ensuring that `front()` always refers to the **highest‑priority** task.  
+- `PRIVATE` is reserved for **control tasks** (e.g., coordinated pause / destroy).
 
-Threads are tracked in an `unordered_map<thread::id, thread>` for precise control during resizing/destruction.
+**Worker Loop (high level)**
+1) Pop the **highest‑priority** task from the queue.  
+2) Execute `Run()`.  
+3) Repeat until a stop signal is received.
+
+**Dynamic scaling (how SetNumberOfThreads works)**
+- **Increase**: spawns new `std::thread` instances, each running `ThreadFunc()` and joining the worker map.  
+- **Decrease**: enqueues **`PRIVATE` control tasks** that cause specific workers to exit; the destructor joins them deterministically.  
+- The pool keeps an `unordered_map<thread::id, thread>` so each removed worker is **joined by ID** once it acknowledges its control task.
 
 ---
 
-### 2) FutureTask<T> — Result‑Returning Tasks (Semaphore‑Guarded)
+### 2) FutureTask<T> - Result‑Returning Tasks (Semaphore‑Guarded)
 `FutureTask<T>` encapsulates a callable `std::function<T()>` and provides **synchronized result retrieval**.
 
 **How it works**
 - `Run()` executes the callable, stores the result in `m_result`, then **releases** a `std::binary_semaphore` initialized with count `0`.  
-- `GetResult()` **acquires** the semaphore before returning `m_result`. This guarantees that `GetResult()`
-  **cannot observe an uninitialized value** — it blocks until the result is ready.
+- `GetResult()` **acquires** the semaphore before returning `m_result`. This guarantees `GetResult()` **cannot observe an uninitialized value** — it blocks until the result is ready.
 
 **Implications**
-- **Safety**: No need for extra condition variables or busy‑wait. The semaphore ensures *happens‑before* between `Run()` completion and `GetResult()` return.  
-- **Usage discipline**: `GetResult()` is **single‑shot**. Because the semaphore is released once,
-  **calling `GetResult()` more than once will block** on subsequent calls. Call exactly once per `FutureTask<T>` instance.
+- **Safety**: No extra condition variables or busy‑wait. The semaphore ensures a strong *happens‑before* between `Run()` completion and `GetResult()` return.  
+- **Usage discipline**: `GetResult()` is **single‑shot** (subsequent calls will block). Call exactly once per `FutureTask<T>` instance.
 
 **API (excerpt)**
 ```cpp
@@ -111,6 +120,13 @@ WaitableQueue<PrioritizedTask, PriorityQueue<PrioritizedTask>> m_queue;
 
 ---
 
+## ⚙️ Why Priority Helps (in practice)
+- **Latency‑sensitive tasks** (e.g., control signals, timers) can preempt backlog by submitting them with `HIGH` or `PRIVATE`.  
+- **Throughput work** (bulk jobs) can run as `MEDIUM`/`LOW` without starving time‑critical paths.  
+- Internal operations like **Pause/Destroy** use `PRIVATE` so control always wins over regular work.
+
+---
+
 ## 🧱 Project Structure
 ```
 📂 src/
@@ -148,6 +164,13 @@ auto ft = std::make_shared<ilrd::ThreadPool::FutureTask<std::string>>(
 pool.AddTask(ft, ilrd::ThreadPool::MEDIUM);
 
 std::string s = ft->GetResult(); // blocks until "ready" is produced
+```
+
+**Resize at runtime**
+```cpp
+pool.SetNumberOfThreads(8);  // scale up
+// ... workload spike handled ...
+pool.SetNumberOfThreads(3);  // scale down (safe, coordinated exits)
 ```
 
 ---
